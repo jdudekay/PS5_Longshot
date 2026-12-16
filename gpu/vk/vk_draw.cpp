@@ -11301,19 +11301,28 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (fallback_role == FallbackRole::Colour) fallback_list_hold(d.indirect, false);
     {
         FINE_SCOPE(FT_HAZARD);
-        const bool pass_hit =
-            ps.open && (!at.depth || ps.depth_layout == at.depth_layout) &&
-            draw_overhead_lean::pass_targets_eq(ps.color, ps.n, ps.depth, ps.width, ps.height,
-                                                at.color_view, at.n, at.depth_view, at.width, at.height);
-        if (lean_mode == 1) {
-            if (!pass_hit) [[unlikely]] begin_pass(cmd, at);
-        } else {
+        // (RX_VK_DRAW_OVERHEAD_LEAN: the open pass kept here, begin_pass called only for other targets: the targets' serial
+        // first, as begin_pass's own test does under RX_VK_CMD_FAST, then the attachments)
+        bool pass_hit = false;
+        if (lean_mode != 0) {
+            const bool layout_ok = ps.open && (!at.depth || ps.depth_layout == at.depth_layout);
+            const bool serial_hit = layout_ok && cmd_fast_on() && ps.rt_serial != ~0ull && ps.rt_serial == at.rt_serial;
+            const auto targets_hit = [&] {
+                return layout_ok && draw_overhead_lean::pass_targets_eq(ps.color, ps.n, ps.depth, ps.width, ps.height,
+                                                                        at.color_view, at.n, at.depth_view, at.width,
+                                                                        at.height);
+            };
+            pass_hit = serial_hit || targets_hit();
             if (lean_mode == 2) [[unlikely]] {
+                const bool eq_hit = targets_hit();
                 bool leg_hit = ps.open && ps.depth == at.depth_view && (!at.depth || ps.depth_layout == at.depth_layout) &&
                                ps.n == at.n && ps.width == at.width && ps.height == at.height;
                 for (int i = 0; i < at.n && leg_hit; i++) leg_hit = ps.color[i] == at.color_view[i];
-                draw_lean_note_check("begin_pass pass_targets_eq", pass_hit == leg_hit, pass_hit, pass_hit, leg_hit);
+                draw_lean_note_check("begin_pass pass_targets_eq", eq_hit == leg_hit && (!serial_hit || leg_hit), pass_hit,
+                                     (uint64_t)eq_hit | (uint64_t)serial_hit << 1, leg_hit);
             }
+        }
+        if (lean_mode != 1 || !pass_hit) {
             begin_pass(cmd, at);
         }
     }
