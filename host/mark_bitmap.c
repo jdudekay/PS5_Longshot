@@ -23,6 +23,8 @@ uint8_t a64_gpu_pages[A64_DIRTY_PAGES / 8];
 __attribute__((constructor)) static void gpu_pages_all(void) {
     if (env_on("HOS_MARK_BITMAP_ALL")) memset(a64_gpu_pages, 0xff, sizeof a64_gpu_pages);
 }
+/* (the lifted code's marks index the table with no wrap: builder/crates/llvm/src/lib.rs `mark`) */
+_Static_assert(((uint64_t)(A64_DIRTY_PAGES) << 12) == HOS_GUEST_SPACE, "a bit for every page of guest memory");
 
 void hos_gpu_pages_set(uint64_t guest, uint64_t size) {
     if (!size) return;

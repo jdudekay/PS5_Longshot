@@ -229,7 +229,7 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
     // ---- the lift's output
     let base = [tc.target.clone(), tc.cpu.clone()].concat();
     let ir_fl = ir_unit_flags(&base, st.ir_level);
-    let ir_hot_fl = relevel(&ir_fl, st.ir_level, st.hot_level);
+    let ir_hot_fl = hot_budget(relevel(&ir_fl, st.ir_level, st.hot_level));
     let ir_cold_fl = relevel(&ir_fl, st.ir_level, st.cold_level);
     // (the lift's C: against gen/rt alone, the lift's choices in its a64_config.h, none on the command line)
     let mut lift_fl = base.clone();
@@ -242,7 +242,7 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
         for (name, listed) in lifted_units(gen_dir)? {
             let stem = name.trim_end_matches(".ll").to_string();
             // (the guest profile's hottest: their branch weights and entry counts are in the IR itself; the ones it
-            // saw never run built cheaply, -O0: a fifth of -O1's compile, half again the code)
+            // saw never run at a level of their own, RX_COLD_OPT)
             let (kind, flags) = if name.starts_with("lifted_hot_") {
                 (Kind::LiftedHotIr, &ir_hot_fl)
             } else if name.starts_with("lifted_cold_") {
@@ -918,13 +918,20 @@ pub(crate) fn sl_flags(sdk: Option<&Path>) -> Vec<String> {
 ///   jump table of 1,953 cases) that was 145 s of a 150 s unit; with the walk going on, 1 s, and the same object.
 /// - `-grow-region-complexity-budget=1000`: greedy register allocation's region growth. On a player's CPU without
 ///   AVX-512 (16 vector registers: most Intel desktops, AMD before Zen 4; `-march=x86-64-v3` too) one float-heavy
-///   function took 23 minutes in the register allocator, the whole build waiting on it; 14 s capped.
+///   function took 23 minutes in the register allocator, the whole build waiting on it; 14 s capped. The profile's hot
+///   units get 4,000 ([`hot_budget`]).
 pub(crate) fn ir_unit_flags(base: &[String], level: Level) -> Vec<String> {
     let mut f = base.to_vec();
     f.extend(s(&["-Wno-everything", "-mcx16", level.flag(), "-g0", "-ffunction-sections"]));
     f.extend(s(&["-mllvm", "-rotation-max-header-size=0", "-mllvm", "-capture-tracking-max-uses-to-explore=5000"]));
     f.extend(s(&["-mllvm", "-cgpp-huge-func=1000", "-mllvm", "-grow-region-complexity-budget=1000"]));
     f
+}
+
+/// A hot unit's flags from a unit's (`f`): with a region budget of 4,000 the register allocator splits live ranges around
+/// the hot blocks where 1,000 gave up and spilled in them (LLVM's own default is 10,000, which measured the same here).
+fn hot_budget(f: Vec<String>) -> Vec<String> {
+    f.iter().map(|x| x.replace("-region-complexity-budget=1000", "-region-complexity-budget=4000")).collect()
 }
 
 #[cfg(test)]
