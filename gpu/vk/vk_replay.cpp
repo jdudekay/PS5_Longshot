@@ -1872,14 +1872,23 @@ bool buf_unchanged(int32_t stage, int32_t index, uint64_t addr, uint64_t size, i
 // them (kStopOp), for the log's line every 120 frames
 std::atomic<int64_t> st_mc_stops[mesh_conv::kStops];
 std::atomic<int64_t> st_mc_stop_ops[64];
+thread_local const uint8_t *mesh_scan_from = nullptr, *mesh_scan_to = nullptr;   // (RX_VK_MESH_CONV=3: the stretch the last scan walked)
 thread_local const uint8_t* mesh_rescan_at = nullptr;   // (the op the last scan ended at, with mesh draws after it: replay())
 /// Right after a barrier of the game's (the pass ended, a full barrier recorded), or right after the op that ended the scan
 /// before with indirect mesh draws after it (a counter's report, an event's wait, a dispatch, a copy: replay() once the op is
 /// recorded): the indirect mesh draws from next up to the next barrier, the first op that may write buffer memory or the
 /// stream's end, converted here at once (vk_draw.cpp mesh_conv_batch: after a full barrier, which leaves out itself after the
 /// game's)
+/// (split_part) What the uniform updates a part's end is about to write will write, told to the plants' batch
+/// (RX_VK_MESH_CONV=3): a count it copied before these bytes change is converted at its draw again
+void ub_tell_mesh_batch() {
+    for (size_t i = ub_first_of_recording; i < ub_updates.size(); i++) mesh_conv_written(ub_updates[i].dst, ub_updates[i].bytes.size());
+}
 void mesh_conv_at_barrier(VkCommandBuffer cmd, const uint8_t* next, const uint8_t* end, bool after_op = false) {
-    mesh_rescan_at = nullptr;
+    const bool over = mesh_conv_mode() >= 3;
+    // (a barrier inside the stretch the last scan walked: its draws have their slots)
+    if (over && !after_op && mesh_scan_from && next > mesh_scan_from && next <= mesh_scan_to && !mesh_conv_batch_lost()) return;
+    mesh_rescan_at = mesh_scan_from = mesh_scan_to = nullptr;
     if (!mesh_conv_batching()) return mesh_conv_batch(cmd, nullptr, 0);
     // (records no GPU write to buffer memory in stream order: state, binds, draws (one whose program writes memory drops the
     // batch as it is drawn: vk_draw.cpp), attachment clears (images), uniform updates (kept in the replay's list, written to
@@ -1896,12 +1905,18 @@ void mesh_conv_at_barrier(VkCommandBuffer cmd, const uint8_t* next, const uint8_
     static_assert(NOP_COUNT_ <= mesh_conv::kOpTable, "mesh_conv.h kOpTable: an op past it would be Stop");
     static constexpr mesh_conv::Ops ops =
         mesh_conv::make_ops(NOP_END, NOP_BARRIER, NOP_DRAW_MESH, pass_ops, sizeof pass_ops / sizeof pass_ops[0]);
+    static constexpr mesh_conv::Known known[] = {
+        {NOP_REPORT_COUNTER, offsetof(nvn_p_counter, addr), mesh_conv::kFixed, 16},
+        {NOP_SIGNAL_EVENT, offsetof(nvn_p_signal, gpu), mesh_conv::kFixed, 4},
+        {NOP_COPY_B2B, offsetof(nvn_p_copy_bb, dst), offsetof(nvn_p_copy_bb, size), 0},
+        {NOP_CLEAR_BUF, offsetof(nvn_p_clear_buf, dst), offsetof(nvn_p_clear_buf, size), 0}};
     thread_local std::vector<mesh_conv::Item> items;
     thread_local uint32_t cut_by = 0;   // (the op the scan before this one ended at, for the log)
     uint32_t stop_op = 0;
     const uint8_t* at = nullptr;
     // (at most 1 MB of slots and 256 draws a batch: a quarter of the ring, so the batch never comes round onto itself)
-    const mesh_conv::Stop why = mesh_conv::scan(ops, next, end, items, 1ull << 20, 256, &stop_op, &at);
+    const mesh_conv::Stop why = mesh_conv::scan(ops, next, end, items, 1ull << 20, 256, &stop_op, &at, over ? known : nullptr, over ? std::size(known) : 0);
+    mesh_scan_from = next, mesh_scan_to = at;
     st_mc_stops[why].fetch_add(1, std::memory_order_relaxed);
     if (after_op && !items.empty()) st_mc_stop_ops[cut_by & 63].fetch_add((int64_t)items.size(), std::memory_order_relaxed);
     // (an op that may write memory ended it: scanned again once the op is recorded, from the op after it. Each op of the
@@ -1917,6 +1932,7 @@ bool op_is_work(uint32_t op) {
 }
 
 void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* end = nullptr) {
+    mesh_scan_from = mesh_scan_to = nullptr;   // (a stream's ops lie where an earlier frame's did)
     // (RX_VK_LOG_RB_WRITERS, RX_VK_READBACK_EARLY: each op said, as the writer of what it writes)
     static const bool rb_writers = rb_writers_on(), early = readback_early_on(), note_ops = rb_writers || early;
     for (;;) {
@@ -2559,13 +2575,16 @@ void split_part(VkCommandBuffer& cmd) {
     // =0: at the last part's on any GPU)
     // (device_policy.h split_ub_flush: not on Intel without mirrors, the mirrors as the run has them; then the switch)
     const bool part_flush = dev.policy.split_ub_flush;
+    if (part_flush) ub_tell_mesh_batch();   // (RX_VK_MESH_CONV=3: before they are written)
     if (part_flush) flush_ub_updates(cmd);
     memory_end_submission(cmd, rec_cur->part);
     full_barrier(cmd, "barrier (recording end)");
     occ_copy_part(cmd);
     submit_recording(*rec_cur, false);
     if (part_flush) ub_first_of_recording = ub_updates.size();
+    mesh_conv_part_end();
     Recording& r = begin_recording(rec_cur_value);
+    mesh_conv_part_begin(r.cmd);   // (RX_VK_MESH_CONV=3: its slots hold in the next part too)
     memory_begin_submission();   // (not memory_gpu_writes_begin: the submission's GPU writes so far stay noted, vk_memory.cpp)
     full_barrier(r.cmd, "barrier (recording start)");
     rec_cur = &r;
@@ -5150,12 +5169,20 @@ void log_frame_stats() {
             static int64_t l_made, l_left;
             int64_t made = 0, left = 0;
             barrier_stats(&made, &left);
-            static int64_t l_relaxed, l_game_frag;
-            const int64_t relaxed = pass_barriers_relaxed(), game_frag = game_barriers_relaxed();
+            static int64_t l_relaxed, l_game_frag, l_owed;
+            const int64_t relaxed = pass_barriers_relaxed(), game_frag = game_barriers_relaxed(), owed = dispatch_barriers_owed();
+            {
+                int64_t carry[2];
+                mesh_conv_carry_stats(carry);
+                logf("vk: a frame: %.2f counts of the plants' batch converted again after a part's end wrote them (uniform updates), "
+                     "%.2f because a part's start copies over them", carry[0] / 120.0, carry[1] / 120.0);
+            }
             logf("vk: a frame: %.1f full barriers recorded, %.1f left out (nothing recorded since the one before), %.1f pass starts "
-                 "and %.1f of the game's barriers ordered in their fragment stages only (draw passes after draw passes)",
-                 (made - l_made) / 120.0, (left - l_left) / 120.0, (relaxed - l_relaxed) / 120.0, (game_frag - l_game_frag) / 120.0);
-            l_made = made, l_left = left, l_relaxed = relaxed, l_game_frag = game_frag;
+                 "and %.1f of the game's barriers ordered in their fragment stages only (draw passes after draw passes), "
+                 "%.2f dispatch barriers owed to the renderer's own work",
+                 (made - l_made) / 120.0, (left - l_left) / 120.0, (relaxed - l_relaxed) / 120.0, (game_frag - l_game_frag) / 120.0,
+                 (owed - l_owed) / 120.0);
+            l_made = made, l_left = left, l_relaxed = relaxed, l_game_frag = game_frag, l_owed = owed;
             std::string fl;   // (NVN's barrier bits: ORDER_PRIMITIVES 1, ORDER_FRAGMENTS 2, ORDER_FRAGMENTS_TILED 4, ORDER_INDIRECT_DATA 8, INVALIDATE_TEXTURE 0x10, _SHADER 0x20, _TEXTURE_DESCRIPTOR 0x40, _ZCULL 0x80)
             std::lock_guard lk(st_barrier_flags_mu);
             for (const auto& [bits, n] : st_barrier_flags) {
@@ -8050,7 +8077,7 @@ bool present_thread_drain() {
 /// (the one rule, so every path that would retire the chain agrees) may this swapchain be let go
 /// and made again now? The presenter thread copies the image index and the chain at the hand-off
 /// (presenter_loop), works away from the presenter's mutex for as long as its fence and its
-/// vkWaitForPresent run, and then reads dev.swap_rendered[index] — while retire clears that vector
+/// vkWaitForPresent run, and then reads dev.swap_rendered[index] â€” while retire clears that vector
 /// and destroys its semaphores and the chain under it. A present still in the making therefore
 /// keeps its chain: the caller waits for the next frame (a wedge of the GPU shows up as the frame
 /// not being shown, which is what a wedged GPU already means, not as the presenter presenting a

@@ -261,6 +261,28 @@ uint64_t texture_bytes();
 /// A full memory barrier (all commands, all accesses): what separates dependent work for now
 /// (why: its label in RX_VK_PASS_TIMING's barrier lines)
 void full_barrier(VkCommandBuffer cmd, const char* why = "barrier (other)");
+/// (longshot) The barrier before a dispatch of the game's: a full one, left out after nothing but dispatches of the game's since
+/// the last full barrier (RX_VK_DISPATCH_WAIT=1: never left out)
+void dispatch_start_barrier(VkCommandBuffer cmd);
+/// Around the one command that is the game's dispatch: it goes on such a run
+struct GameDispatch {
+    const bool run;
+    explicit GameDispatch(VkCommandBuffer cmd);
+    ~GameDispatch();
+};
+/// dispatch()'s way out, whichever it takes: nothing is owed past it (vk_work.h dispatch_barrier_owed)
+struct DispatchOwedEnd {
+    ~DispatchOwedEnd();
+};
+/// Around the renderer's copy of an indirect dispatch's grid: it reads the 12 bytes the dispatch itself reads, so what holds for
+/// the dispatch holds for it, and no barrier is owed to it
+struct DispatchArgsRead {
+    const bool owed;
+    DispatchArgsRead();
+    ~DispatchArgsRead();
+};
+/// The left-out dispatch barriers recorded after all, before work of the renderer's own, since the start
+int64_t dispatch_barriers_owed();
 inline bool is_depth_texture(const Texture* t) {
     return t && (t->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
 }
