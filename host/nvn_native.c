@@ -1517,9 +1517,11 @@ NV(nvnCommandBufferAddCommandMemory) {
    looking at the others (a scan of every copy at each call was ~4% of TOTK's frame threads: ~22000 live copies). By
    4 KiB page a 2 MiB range walked ~500 buckets under the exclusive lock the recording threads also take
    (totk-pc-recomp dc69797: 1.4.3 field walk 72-77 -> 78-80 fps with 64 KiB blocks). HOS_NVN_REC_SHIFT=12: by page. */
-typedef struct rec_node { uint64_t ctl; uint8_t *copy; struct rec_node *next; int marked; } rec_node;
+typedef struct rec_node { uint64_t ctl; uint8_t *copy; struct rec_node *next; int marked; uint32_t hidx; } rec_node;
 #define REC_BUCKETS 65536u
+#define REC_BITMAP_WORDS ((REC_BUCKETS + 63u) / 64u)
 static rec_node **rec_buckets;
+static uint64_t rec_nonempty[REC_BITMAP_WORDS];
 static size_t ncopies;
 static size_t npins;   /* (tex_copy: the texture copies, logged with the recordings) */
 static unsigned rec_shift = 16;   /* (set when the buckets are made) */
@@ -1527,7 +1529,7 @@ static unsigned rec_bucket(uint64_t ctl) { return (unsigned)(((ctl >> rec_shift)
 static SRWLOCK copy_lock = SRWLOCK_INIT;
 static volatile LONG64 copy_bytes;
 #define COPY_MAGIC 0x59504f43444d43ull   /* "CMDCOPY" */
-typedef struct { uint64_t magic, bytes, cls; } copy_prefix;   /* (cls: its pool class) */
+typedef struct { uint64_t magic; uint32_t bytes, hw_bytes; uint16_t cls, pad; uint32_t reserved; } copy_prefix;   /* (cls: its pool class; pad bit 0: inline rec_node) */
 _Static_assert(sizeof(copy_prefix) == SEG_PFX, "a segment keeps room for a copy's prefix");
 /* released copies wait until the replay passed every submit made before their release (the replay runs behind) */
 typedef struct { copy_prefix *p; uint64_t after; } dead_copy;
@@ -1601,7 +1603,6 @@ static void live_handle_remove(uint64_t h) {   /* (copy_lock held exclusively; b
 /* (longshot) The least `after` of the dead copies (UINT64_MAX: none): every AddControlMemory went through all of them under the
    exclusive lock, though none could go before the replay passed that one */
 static uint64_t dead_first = UINT64_MAX;
-static void free_dead_copies(void) {   /* (copy_lock held) */
     const uint64_t done = rx_nvn_replayed();
     if (done < dead_first) return;
     uint64_t first = UINT64_MAX;
@@ -1636,7 +1637,9 @@ static void release_copies(uint64_t lo, uint64_t hi) {
     const uint64_t pages = ((hi - 1) >> rec_shift) - (lo >> rec_shift) + 1;
     const uint64_t steps = pages > REC_BUCKETS ? REC_BUCKETS : pages;
     for (uint64_t k = 0; k < steps; k++) {
+        if (pages > REC_BUCKETS && !(k & 63) && !rec_nonempty[k >> 6]) { k += 63; continue; }
         const unsigned b = pages > REC_BUCKETS ? (unsigned)k : rec_bucket(((lo >> rec_shift) + k) << rec_shift);
+        if (!(rec_nonempty[b >> 6] & (1ull << (b & 63)))) continue;
         for (rec_node **pn = &rec_buckets[b]; *pn;) {
             rec_node *n = *pn;
             if (n->ctl < lo || n->ctl >= hi) {
@@ -1644,11 +1647,13 @@ static void release_copies(uint64_t lo, uint64_t hi) {
                 continue;
             }
             copy_prefix *p = (copy_prefix *)n->copy - 1;
-            p->magic = 0;   /* (no submit names it any more) */
-            live_handle_remove((uint64_t)(uintptr_t)n->copy);
+            __atomic_store_n(&p->magic, 0, __ATOMIC_SEQ_CST);   /* (no submit names it any more) */
+            if (n->hidx) rec_handle_free(n->hidx - 1);
+            else live_handle_remove((uint64_t)(uintptr_t)n->copy);
             dead_copy_add(p, after);
             *pn = n->next;
-            free(n);
+            if (!rec_buckets[b]) rec_nonempty[b >> 6] &= ~(1ull << (b & 63));
+            if (!(n->marked & 2)) free(n);
             ncopies--;
         }
     }
@@ -1676,33 +1681,41 @@ static size_t sweep_overwritten_copies(void) {   /* (copy_lock held) */
     static unsigned next_slice;   /* (the next slice's first bucket) */
     const unsigned from = next_slice;
     next_slice = (next_slice + SWEEP_SLICE) % REC_BUCKETS;
-    for (unsigned s = 0; s < SWEEP_SLICE; s++) {
-        const unsigned b = (from + s) % REC_BUCKETS;
-        for (rec_node **pn = &rec_buckets[b]; *pn;) {
-            rec_node *n = *pn;
-            uint64_t mark[2];
-            if (!n->marked) {
-                pn = &n->next;
-                continue;
+    for (unsigned w = 0; w < SWEEP_SLICE / 64; w++) {
+        const unsigned wi = ((from >> 6) + w) & (REC_BITMAP_WORDS - 1);
+        uint64_t bits = rec_nonempty[wi];
+        while (bits) {
+            const unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            const unsigned b = (wi << 6) | bit;
+            for (rec_node **pn = &rec_buckets[b]; *pn;) {
+                rec_node *n = *pn;
+                uint64_t mark[2];
+                if (!(n->marked & 1)) {
+                    pn = &n->next;
+                    continue;
+                }
+                void *at = hos_guest_range(n->ctl, sizeof mark);
+                if (!at) {
+                    pn = &n->next;
+                    continue;
+                }
+                memcpy(mark, at, sizeof mark);
+                if (mark[0] == COPY_MARK && mark[1] == (uint64_t)(uintptr_t)n->copy) {
+                    pn = &n->next;
+                    continue;
+                }
+                copy_prefix *pre = (copy_prefix *)n->copy - 1;
+                __atomic_store_n(&pre->magic, 0, __ATOMIC_SEQ_CST);   /* (copy_read_begin's order) */
+                if (n->hidx) rec_handle_free(n->hidx - 1);
+                else live_handle_remove((uint64_t)(uintptr_t)n->copy);
+                dead_copy_add(pre, after);
+                *pn = n->next;
+                if (!rec_buckets[b]) rec_nonempty[wi] &= ~(1ull << bit);
+                if (!(n->marked & 2)) free(n);
+                ncopies--;
+                swept++;
             }
-            void *at = hos_guest_range(n->ctl, sizeof mark);
-            if (!at) {
-                pn = &n->next;
-                continue;
-            }
-            memcpy(mark, at, sizeof mark);
-            if (mark[0] == COPY_MARK && mark[1] == (uint64_t)(uintptr_t)n->copy) {
-                pn = &n->next;
-                continue;
-            }
-            copy_prefix *pre = (copy_prefix *)n->copy - 1;
-            pre->magic = 0;
-            live_handle_remove((uint64_t)(uintptr_t)n->copy);
-            dead_copy_add(pre, after);
-            *pn = n->next;
-            free(n);
-            ncopies--;
-            swept++;
         }
     }
     static int logged;
@@ -1736,16 +1749,6 @@ NV(nvnCommandBufferBeginRecording) {
     o->hw_used -= 8;   /* BEGIN / END have no hardware equivalent */
     o->hw_start = o->hw_used;
 }
-/* the recording, BEGIN to END, is contiguous in the command buffer's segment: one copy of it */
-static uint8_t *flatten(const uint8_t *p, size_t n) {
-    unsigned cls;
-    uint8_t *out = (uint8_t *)pool_get(sizeof(copy_prefix) + n, &cls, "native NVN: recording copy");
-    memcpy(out + sizeof(copy_prefix), p, n);
-    copy_prefix *pre = (copy_prefix *)out;
-    pre->cls = cls;
-    pre->magic = COPY_MAGIC;
-    pre->bytes = sizeof(copy_prefix) + n;
-    InterlockedAdd64(&copy_bytes, (LONG64)pre->bytes);
     return out + sizeof(copy_prefix);
 }
 /* (longshot) A recording that fills more than a quarter of its segment's block becomes its handle in place: the prefix goes in
@@ -1758,9 +1761,13 @@ static uint8_t *rec_hand_over(cmd_rec *r) {
     const size_t n = (size_t)(r->cur - r->seg), cap = seg_cap(r);
     if (!v || SEG_PFX + n <= cap / 4) return NULL;
     copy_prefix *pre = (copy_prefix *)seg_block(r);
-    pre->cls = pool_off() ? POOL_MAX + 1 : pool_class(cap);   /* (the block's, as cmd_release would give it back) */
+    pre->cls = (uint16_t)(pool_off() ? POOL_MAX + 1 : pool_class(cap));   /* (the block's, as cmd_release would give it back) */
+    const size_t node_off = (SEG_PFX + n + 7u) & ~7ull;
+    pre->pad = node_off + sizeof(rec_node) <= cap ? 1 : 0;   /* (inline rec_node only when room remains in the block) */
+    pre->hw_bytes = ~0u;   /* (computed lazily in inline_recording if called) */
     pre->magic = COPY_MAGIC;
-    pre->bytes = SEG_PFX + n;
+    pre->bytes = (uint32_t)(SEG_PFX + n);
+    pre->reserved = 0;
     InterlockedAdd64(&copy_bytes, (LONG64)pre->bytes);
     InterlockedAdd64(&seg_bytes, -(LONG64)cap);
     InterlockedDecrement64(&seg_count);
@@ -1789,6 +1796,28 @@ static void watch_handle_called(Ctx *c, uint64_t h, const char *how) {
         hos_log("nvn: watched recording %llx %s at %.3f s from %s", (unsigned long long)h, how, hos_now_ns() * 1e-9, b);
     }
 }
+static uint64_t rec_handle_register(rec_node *n, uint8_t *copy) {   /* (copy_lock held exclusively) */
+    if (((uint64_t)(uintptr_t)copy >> 48) == 0) {
+        const uint64_t h = rec_handle_alloc(copy, &n->hidx);
+        if (h) return h;
+    }
+    n->hidx = 0;
+    live_handle_add((uint64_t)(uintptr_t)copy);
+    return (uint64_t)(uintptr_t)copy;
+}
+static rec_node *recording_node_alloc(uint8_t *copy) {
+    copy_prefix *pre = (copy_prefix *)copy - 1;
+    rec_node *n;
+    if (pre->pad & 1) {
+        const size_t node_off = ((size_t)pre->bytes + 7u) & ~7ull;
+        n = (rec_node *)((uint8_t *)pre + node_off);
+        n->marked = 2;   /* (bit 1: inline in recording's pool block, no malloc/free; bit 0: COPY_MARK written) */
+    } else {
+        n = (rec_node *)hos_xmalloc(sizeof *n, "native NVN: recording node");
+        n->marked = 0;
+    }
+    return n;
+}
 NV(nvnCommandBufferEndRecording) {
 #ifdef TRACY_ENABLE
     HT_ZONE(tz, "nvnCommandBufferEndRecording");   /* (the recorded commands' copy) */
@@ -1805,15 +1834,16 @@ NV(nvnCommandBufferEndRecording) {
     /* the copy is tied to the control memory position the console driver's descriptor would take */
     const uint64_t at = o->ctl + (o->ctl_used < o->ctl_size ? o->ctl_used : 0);
     o->ctl_used += 64;
-    rec_node *n = (rec_node *)malloc(sizeof *n);
+    rec_node *n = recording_node_alloc(copy);
     n->ctl = o->ctl ? at : ~0ull;
     n->copy = copy;
-    n->marked = 0;
+    n->hidx = 0;
     if (o->ctl && o->ctl_used <= o->ctl_size) {   /* (the mark in the descriptor's place: see sweep_overwritten_copies) */
         const uint64_t mark[2] = {COPY_MARK, (uint64_t)(uintptr_t)copy};
         memcpy(gw(at, sizeof mark), mark, sizeof mark);
-        n->marked = 1;
+        n->marked |= 1;
     }
+    uint64_t handle = 0;
     AcquireSRWLockExclusive(&copy_lock);
     if (!rec_buckets) {
         const char *e = getenv("HOS_NVN_REC_SHIFT");
@@ -1823,8 +1853,9 @@ NV(nvnCommandBufferEndRecording) {
     const unsigned b = rec_bucket(n->ctl);
     n->next = rec_buckets[b];
     rec_buckets[b] = n;
+    rec_nonempty[b >> 6] |= 1ull << (b & 63);
     ncopies++;
-    live_handle_add((uint64_t)(uintptr_t)copy);
+    handle = rec_handle_register(n, copy);
     static uint64_t made;
     const uint64_t recording = ++made;
     const size_t swept = recording % SWEEP_EVERY == 0 ? sweep_overwritten_copies() : 0;
@@ -1845,11 +1876,11 @@ NV(nvnCommandBufferEndRecording) {
         if (away) hos_vcore_back();
     }
     if (watch_draw_cmd && watch_draw_cmd == (void *)o && nwatch_handles < 16) {
-        watch_handles[nwatch_handles++] = (uint64_t)(uintptr_t)copy;
+        watch_handles[nwatch_handles++] = handle;
         watch_draw_cmd = NULL;
-        hos_log("nvn: watched draw's recording is %llx", (unsigned long long)(uintptr_t)copy);
+        hos_log("nvn: watched draw's recording is %llx", (unsigned long long)handle);
     }
-    RET((uint64_t)(uintptr_t)copy);
+    RET(handle);
 }
 NV(nvnCommandBufferIsRecording) { RET(CB(P(0))->recording != 0); }
 /* (longshot) Without copy_lock first: every CallCommands handle took it shared, and while a recording thread held it or waited
@@ -1870,11 +1901,18 @@ static void check_handle(uint64_t h) {
 /* a called recording is copied into the caller at the call (it is complete now; the game may retire it before the
    caller is submitted) */
 static void inline_recording(nvn_cmd *o, uint64_t h) {
-    check_handle(h);
+    const uint64_t h_tag = (h & REC_HANDLE_TAG) ? h : 0;
+    if (h_tag) {
+        h = rec_handle_ptr(h_tag);
+        rec_handle_verify(h_tag, h);
+    } else {
+        check_handle(h);
+    }
     const copy_prefix *pre = (const copy_prefix *)(uintptr_t)h - 1;
     const size_t total = (size_t)pre->bytes - sizeof *pre;   /* BEGIN, the records, END: the records in one copy */
     if (total <= 16) return;
     const size_t n = total - 16;
+    const size_t hw = pre->hw_bytes != ~0u ? (size_t)pre->hw_bytes : recording_hw_bytes((const uint8_t *)(uintptr_t)h, total);
     cmd_rec *r = cmd_host(o);
     cmd_reserve_rec(r, n);
     memcpy(r->cur, (const uint8_t *)(uintptr_t)h + 8, n);
@@ -2589,7 +2627,13 @@ NV(nvnQueueSubmitCommands) {
                     (unsigned long long)q->submits, n, (unsigned long long)c->x[30]);
     }
     for (int i = 0; i < n; i++) {
-        check_handle(h[i]);
+        const uint64_t h_tag = (h[i] & REC_HANDLE_TAG) ? h[i] : 0;
+        if (h_tag) {
+            h[i] = rec_handle_ptr(h_tag);
+            rec_handle_verify(h_tag, h[i]);
+        } else {
+            check_handle(h[i]);
+        }
         resolve_deferred((uint8_t *)(uintptr_t)h[i]);
     }
     held_init();

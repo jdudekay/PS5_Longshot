@@ -32,23 +32,23 @@ uint8_t a64_dirty[A64_DIRTY_PAGES];
    PtrHash (SEA 2025) on miss (eliminates both the old 2 MB L2-thrashing cache and O(log N) binary search). */
 #define A64_PH_K1 0x9E3779B97F4A7C15ULL
 #define A64_PH_C  0x517CC1B727220A95ULL
-#define A64_L1_SLOTS 2048u
-#define A64_NO_FN 0x7FFFFFFF
-static uint64_t a64_l1_cache[A64_L1_SLOTS];
+#define A64_L1_SLOTS 1024u
+#define A64_NO_FN 0x7FFFFFFF   /* a slot's offset for an address with no function */
+static _Thread_local uint64_t a64_l1_cache[A64_L1_SLOTS];
 
 A64_WEAK A64Fn a64_lookup_host(uint64_t addr) { (void)addr; return NULL; }
 
 static inline void a64_l1_store(uint64_t *slot, uint32_t a, A64Fn f) {
     const intptr_t delta = (intptr_t)f - (intptr_t)&a64_lookup;
     if (delta == (int32_t)delta && (int32_t)delta != A64_NO_FN)
-        __atomic_store_n(slot, (uint64_t)a << 32 | (uint32_t)(int32_t)delta, __ATOMIC_RELAXED);
+        *slot = (uint64_t)a << 32 | (uint32_t)(int32_t)delta;
 }
 
 A64Fn a64_lookup(uint64_t addr) {
     if (__builtin_expect((addr >> 32) != 0 || !addr, 0)) return NULL;   /* (code lies below 4 GB) */
     const uint32_t a = (uint32_t)addr;
     uint64_t *l1 = &a64_l1_cache[((a >> 2) ^ (a >> 13)) & (A64_L1_SLOTS - 1u)];
-    const uint64_t e = __atomic_load_n(l1, __ATOMIC_RELAXED);
+    const uint64_t e = *l1;
     if (__builtin_expect((uint32_t)(e >> 32) == a, 1))
         return (int32_t)(uint32_t)e == A64_NO_FN ? NULL : (A64Fn)((intptr_t)&a64_lookup + (int32_t)(uint32_t)e);
 
@@ -76,7 +76,7 @@ A64Fn a64_lookup(uint64_t addr) {
         f = lo < a64_fn_count && a64_fn_addr[lo] == a ? a64_fn_ptr[lo] : a64_lookup_host(addr);
     }
     if (f) a64_l1_store(l1, a, f);
-    else __atomic_store_n(l1, (uint64_t)a << 32 | (uint32_t)A64_NO_FN, __ATOMIC_RELAXED);
+    else *l1 = (uint64_t)a << 32 | (uint32_t)A64_NO_FN;   /* (misses too) */
     return f;
 }
 

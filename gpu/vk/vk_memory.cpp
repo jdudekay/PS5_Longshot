@@ -1496,7 +1496,7 @@ void destroy_buffer_later(VkBuffer buffer, VmaAllocation alloc) {
     }
     cap_gone_cv.notify_one();
 }
-void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size, bool from_worker = false) {
+void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size, bool from_worker = false, bool use_ring = true) {
     if (cap_arena_owns(alloc)) {   // (RX_VK_CAP_ARENA_MB: back to its block; no memory freed)
         cap_note_arena(false);
         destroy_buffer(buffer, alloc);
@@ -1565,9 +1565,10 @@ void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size
     if (cap_free_async_on() && !cap_shutting_down.load()) return destroy_buffer_later(buffer, alloc);
     destroy_buffer(buffer, alloc);
 }
+bool mirror_on();   // (below)
 void cap_buf_retire(std::map<uint64_t, CapBuf>::iterator it) {
     cap_bytes -= it->second.size;
-    cap_buf_free(it->second.buffer, it->second.alloc, it->second.map, it->second.size);
+    cap_buf_free(it->second.buffer, it->second.alloc, it->second.map, it->second.size, false, mirror_on());
     cap_bufs.erase(it);
 }
 void cap_free_trim(uint64_t keep_bytes) {
@@ -1945,10 +1946,10 @@ void shadow_drop_range(uint64_t lo, uint64_t hi) {   // (shadow_mu held)
 /// (the spans unused for 1800 presents dropped with their shadow pages; the rest published for the capture)
 void publish_tex_spans(uint64_t frame) {
     std::lock_guard lk(shadow_mu);
-    // (a span ages by the present: looked over once a present, not at each of its ~20 submissions, which walked
-    // the ~300 spans every time, 1 ms a frame on a Steam Deck)
+    // (a span ages by 1800 presents: sweep every 64 presents rather than walking the std::map every frame,
+    // while newly added or grown spans still publish immediately via tex_spans_changed)
     static uint64_t swept = ~0ull;
-    if (frame != swept) {
+    if (swept == ~0ull || frame < swept || frame - swept >= 64) {
         swept = frame;
         for (auto it = tex_spans.begin(); it != tex_spans.end();) {
             if (frame > it->second.second + 1800) {
@@ -2714,7 +2715,7 @@ std::unique_ptr<Capture> capture_make() {
     c->pages.clear(), c->copied.clear(), c->slots.clear(), c->nbytes = 0, c->late.clear(), c->late_pv.clear(), c->late_value = 0,
     c->late_done = 0;
     c->late_new.clear();
-    if (c->map) cap_buf_free(c->buffer, c->alloc, c->map, c->bsize), c->buffer = VK_NULL_HANDLE, c->map = nullptr;
+    if (c->map) cap_buf_free(c->buffer, c->alloc, c->map, c->bsize, false, mirror_on()), c->buffer = VK_NULL_HANDLE, c->map = nullptr;
     stage_put(*c);
     // (only the pools mirrored in VRAM, the ones the mirrors are filled from, and only their part of the write marks:
     // every written page was taken at first (hundreds of MB a submit where the game streams its world), and the whole
@@ -4017,7 +4018,7 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
     if (fixed) late_fix_kept(c->buffer == VK_NULL_HANDLE, value);   // (the buffer kept with the captures: else nothing reads the pages)
     cap_view_bump();
     stage_put(*c);   // (the shadow's copies from it are done: copy_pairs returned)
-    if (c->map) cap_buf_free(c->buffer, c->alloc, c->map, c->bsize), c->buffer = VK_NULL_HANDLE, c->map = nullptr;
+    if (c->map) cap_buf_free(c->buffer, c->alloc, c->map, c->bsize, false, mirror_on()), c->buffer = VK_NULL_HANDLE, c->map = nullptr;
     {
         std::lock_guard lk(cap_mu);
         if (spare.size() < 8) spare.push_back(std::move(c));
@@ -5978,6 +5979,10 @@ void span_memo_flush(bool mu_held) {
     }
 }
 
+[[gnu::always_inline]] inline void pool_note_heat(Pool* p, uint64_t size) {
+    if (mirror_on()) __atomic_fetch_add(&p->heat, Pool::heat_of(size), __ATOMIC_RELAXED);
+}
+
 bool span_memo_hit(uint64_t guest, uint64_t size, uint64_t stamp, BufferRef& out) {
     if (!size || guest + size < guest) return false;
     if (span_memo_tbl.stamp != stamp) {
@@ -5992,14 +5997,18 @@ bool span_memo_hit(uint64_t guest, uint64_t size, uint64_t stamp, BufferRef& out
     for (uint32_t i = 0; i < n; i++) {
         SpanMemo& e = span_memo_tbl.entries[i];
         if (guest >= e.lo && end <= e.hi) {
-            const uint64_t h = Pool::heat_of(size);
-            const uint64_t total_heat = (uint64_t)e.pending_heat + h;
-            if (++e.hits >= 64 || total_heat > UINT32_MAX) {
-                __atomic_fetch_add(&e.p->heat, total_heat, __ATOMIC_RELAXED);
-                e.pending_heat = 0;
-                e.hits = 0;
+            if (mirror_on()) {
+                const uint64_t h = Pool::heat_of(size);
+                const uint64_t total_heat = (uint64_t)e.pending_heat + h;
+                if (++e.hits >= 64 || total_heat > UINT32_MAX) {
+                    __atomic_fetch_add(&e.p->heat, total_heat, __ATOMIC_RELAXED);
+                    e.pending_heat = 0;
+                    e.hits = 0;
+                } else {
+                    e.pending_heat = (uint32_t)total_heat;
+                }
             } else {
-                e.pending_heat = (uint32_t)total_heat;
+                note_in_place_read(!mirror_upload);
             }
             out = BufferRef{e.buf, guest - e.lo, size, 0};
             if (i > 0) std::swap(span_memo_tbl.entries[i], span_memo_tbl.entries[0]);
@@ -6010,7 +6019,10 @@ bool span_memo_hit(uint64_t guest, uint64_t size, uint64_t stamp, BufferRef& out
 }
 
 void span_memo_store(Pool* p, uint64_t stamp, bool mu_held = false) {
-    if (!p || p->sparse || p->mstate != Pool::MIRROR_ON || p->mirror == VK_NULL_HANDLE || p->lo >= p->hi) return;
+    if (!p || p->sparse || p->lo >= p->hi) return;
+    const bool mirrored = mirror_on();
+    const VkBuffer buf = mirrored ? ((p->mstate == Pool::MIRROR_ON) ? p->mirror : VK_NULL_HANDLE) : p->buffer;
+    if (buf == VK_NULL_HANDLE) return;
     if (span_memo_tbl.stamp != stamp) {
         span_memo_flush(mu_held);
         span_memo_tbl.stamp = stamp;
@@ -6022,7 +6034,7 @@ void span_memo_store(Pool* p, uint64_t stamp, bool mu_held = false) {
         if (span_memo_tbl.entries[i].p == p) {
             span_memo_tbl.entries[i].lo = p->lo;
             span_memo_tbl.entries[i].hi = p->hi;
-            span_memo_tbl.entries[i].buf = p->mirror;
+            span_memo_tbl.entries[i].buf = buf;
             if (i > 0) std::swap(span_memo_tbl.entries[i], span_memo_tbl.entries[0]);
             return;
         }
@@ -6036,13 +6048,17 @@ void span_memo_store(Pool* p, uint64_t stamp, bool mu_held = false) {
         slot = span_memo_tbl.evict_idx;
         if (slot == 0 || slot >= 8) slot = 7;
         span_memo_tbl.evict_idx = (slot == 1) ? 7 : (slot - 1);
-        if (span_memo_tbl.entries[slot].pending_heat) {
+        if (mirrored && span_memo_tbl.entries[slot].pending_heat) {
             __atomic_fetch_add(&span_memo_tbl.entries[slot].p->heat, span_memo_tbl.entries[slot].pending_heat,
                                __ATOMIC_RELAXED);
         }
     }
-    span_memo_tbl.entries[slot] = SpanMemo{p->lo, p->hi, p->mirror, p, 0, 0};
+    span_memo_tbl.entries[slot] = SpanMemo{p->lo, p->hi, buf, p, 0, 0};
     if (slot > 0) std::swap(span_memo_tbl.entries[slot], span_memo_tbl.entries[0]);
+}
+
+[[gnu::always_inline]] inline void span_memo_store_if_uma(Pool* p, bool written, bool mu_held) {
+    if (!written && !mirror_on() && desc_span_fast_on() && !p->sparse) span_memo_store(p, gpu_bind_stamp(), mu_held);
 }
 
 void note_direct_write(Pool& p, uint64_t off, uint64_t size) {   // (pools_mu held)
@@ -6093,14 +6109,11 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
         Pool* p = tl.p;
         const uint64_t off = guest - p->lo;
         if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;
-        // (longshot: heat is read only by mirrors_by_heat, which runs only with the buffer pools' VRAM mirrors on (the memory
-        // epoch returns before it when mirror_on() is off, as on the PS5, whose unified memory has none). The atomic add was
-        // then a locked instruction a bind for nothing: the console binds ~3500 draws' buffers a frame)
-        const bool mirrored = mirror_on();
-        if (mirrored) __atomic_fetch_add(&p->heat, Pool::heat_of(size), __ATOMIC_RELAXED);
-        if (!mirrored || !mirror_upload || p->mstate == Pool::MIRROR_REFUSED || p->mstate == Pool::MIRROR_WANTED) {
+        pool_note_heat(p, size);   // (longshot: mirrors_by_heat)
+        if (!mirror_on() || !mirror_upload || p->mstate == Pool::MIRROR_REFUSED || p->mstate == Pool::MIRROR_WANTED) {
             maybe_populate_read_span(*p, gpu, off, size, p->buffer, false);
             note_in_place_read(!mirror_upload);
+            span_memo_store_if_uma(p, false, false);
             return remember({p->buffer, off, size, 0});
         }
         if (p->mstate == Pool::MIRROR_ON && p->synced_epoch == mirror_epoch &&
@@ -6140,6 +6153,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
         if (written) shadow_forget(*p, off, std::min(size, p->hi - p->lo - off));
         if (!written) maybe_populate_read_span(*p, gpu, off, size, p->buffer, false);
         note_in_place_read(!mirror_upload);
+        span_memo_store_if_uma(p, written, true);
         return remember({p->buffer, off, size, 0});
     }
     // (a pool's mirror is made at its first binding, in this part's uploads: bound in guest memory until the next
