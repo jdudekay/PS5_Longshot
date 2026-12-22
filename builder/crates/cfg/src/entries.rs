@@ -71,6 +71,17 @@ pub fn candidates(image: &Image, modules: &[ModuleInfo]) -> BTreeSet<u64> {
     e
 }
 
+/// A mod's module, named `mod<digits>.<file>`.
+pub fn is_mod_module(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("mod") else { return false };
+    let Some((digits, tail)) = rest.split_once('.') else { return false };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && !tail.is_empty()
+}
+
+/// Jump targets into `main` from mod modules (unused without mod-module scanning).
+pub fn mod_jump_targets(_image: &Image, _modules: &[ModuleInfo]) -> BTreeSet<u64> {
+    BTreeSet::new()
+}
 /// The defined function symbols by address: the first name of each, in module and table order (nx_image's
 /// `symbol_names`).
 pub fn names(modules: &[ModuleInfo]) -> HashMap<u64, String> {
