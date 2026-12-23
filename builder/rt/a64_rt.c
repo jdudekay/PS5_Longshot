@@ -125,14 +125,14 @@ static void no_function(Ctx *c, uint64_t target, const char *why) {
 
 void a64_icall(Ctx *c, uint64_t target) {
     A64Fn f = a64_lookup(target);
-    if (f) f(c);
+    if (f) a64_enter(f, c);
     else no_function(c, target, "indirect call to an address with no function");
 }
 
 void a64_ijump(Ctx *c, uint64_t target) {
     a64_ijump_hook(c, target);
     A64Fn f = a64_lookup(target);
-    if (f) f(c);
+    if (f) a64_enter(f, c);
     else no_function(c, target, "indirect jump to an address with no function");
 }
 
@@ -201,13 +201,15 @@ static int site_profiling(void) {
 }
 
 /* A site's first slot missed: its second, else looked up and kept in a free slot (only the first two targets: a site
-   calling many would otherwise keep rewriting a line other threads read) */
-static void site_call(Ctx *c, uint64_t target, uint64_t *site, int call, const char *why) {
+   calling many would otherwise keep rewriting a line other threads read). `c` is the lifted caller's own argument, handed
+   on as it is; what is no lifted function gets the context itself */
+static void site_call(A64CtxBiased *c, uint64_t target, uint64_t *site, int call, const char *why) {
     if (site_prof_on && site_profiling()) {
+        Ctx *const u = a64_ctx_unbias(c);
         if (call) {   /* (a BR's x30 is not its site) */
-            site_prof_count(c->x[30] - 4, target);
-            a64_icall(c, target);
-        } else a64_ijump(c, target);
+            site_prof_count(u->x[30] - 4, target);
+            a64_icall(u, target);
+        } else a64_ijump(u, target);
         return;
     }
     const uint64_t e = __atomic_load_n(&site[1], __ATOMIC_RELAXED);
@@ -217,7 +219,7 @@ static void site_call(Ctx *c, uint64_t target, uint64_t *site, int call, const c
     }
     A64Fn f = a64_lookup(target);
     if (!f) {
-        no_function(c, target, why);
+        no_function(a64_ctx_unbias(c), target, why);
         return;
     }
     const intptr_t delta = (intptr_t)f - (intptr_t)&a64_lookup;
@@ -229,12 +231,12 @@ static void site_call(Ctx *c, uint64_t target, uint64_t *site, int call, const c
     f(c);
 }
 
-void a64_icall_site(Ctx *c, uint64_t target, uint64_t *site) {
+void a64_icall_site(A64CtxBiased *c, uint64_t target, uint64_t *site) {
     site_call(c, target, site, 1, "indirect call to an address with no function");
 }
 
-void a64_ijump_site(Ctx *c, uint64_t target, uint64_t *site) {
-    a64_ijump_hook(c, target);
+void a64_ijump_site(A64CtxBiased *c, uint64_t target, uint64_t *site) {
+    a64_ijump_hook(a64_ctx_unbias(c), target);
     site_call(c, target, site, 0, "indirect jump to an address with no function");
 }
 

@@ -691,7 +691,7 @@ static DWORD WINAPI thread_main(void *p) {
     }
     c->x[0] = t->arg;
     c->x[30] = 0;
-    f(c);
+    a64_enter(f, c);
     hook = hos_thread_exit_hook ? G64(hos_thread_exit_hook) : 0;
     if (hook) {
         c->x[0] = t->guest_tt;

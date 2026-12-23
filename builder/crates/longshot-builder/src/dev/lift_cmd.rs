@@ -86,8 +86,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--slim" => slim = Some(value("a list of parts")?),
             "--mark-each" => o.mark_each = true,
             "--no-simplify" => o.no_simplify = true,
-            "--split-over" => o.split.over = number(value("a number")?)? as usize,
-            "--split-piece" => o.split.piece = number(value("a number")?)?.max(1) as usize,
+            "--split-over" => {
+                o.fixed_split = true;
+                o.split.over = number(value("a number")?)? as usize;
+            }
+            "--split-piece" => {
+                o.fixed_split = true;
+                o.split.piece = number(value("a number")?)?.max(1) as usize;
+            }
             "--unit-cost" => o.sizing.budget = number(value("a number")?)?.max(1),
             "--hot-unit-cost" => o.sizing.hot_budget = number(value("a number")?)?.max(1),
             "--cold-unit-cost" => o.sizing.cold_budget = number(value("a number")?)?,
@@ -168,6 +174,20 @@ pub fn run(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::parse;
+
+    #[test]
+    fn explicit_split_settings_apply_to_hot_functions_too() {
+        let flags = ["--work".into(), "test".into()];
+        let defaults = parse(&flags).unwrap().o;
+        assert!(!defaults.fixed_split);
+        for (flag, n) in [("--split-over", 60000), ("--split-piece", 20000)] {
+            let mut args = flags.to_vec();
+            args.extend([flag.into(), n.to_string()]);
+            let o = parse(&args).unwrap().o;
+            assert_eq!(o.split, defaults.split);
+            assert!(o.fixed_split);
+        }
+    }
 
 
     #[test]

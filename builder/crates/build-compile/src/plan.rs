@@ -155,6 +155,8 @@ pub struct Plan {
     pub sl: Option<PathBuf>,
     /// Whether the game's executable is linked.
     pub link_game: bool,
+    /// What the link that takes the hot units adds (`RX_HOT_LTO`, [`hot_lto_link`]). Empty: plain objects.
+    pub hot_lto_link: Vec<String>,
     /// The log's lines about the plan.
     pub notes: Vec<String>,
 }
@@ -179,6 +181,10 @@ fn sorted_files(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
 fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
+
+/// The warnings of the host's C and the lift's: none, but a pointer of another type is an error (a lifted function given
+/// the context's start: rt/a64.h's A64CtxBiased).
+const C_WARNINGS: [&str; 2] = ["-Wno-everything", "-Werror=incompatible-pointer-types"];
 
 /// `flags` with the level `from` replaced by `to`.
 fn relevel(flags: &[String], from: Level, to: Level) -> Vec<String> {
@@ -234,7 +240,8 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
     // (the lift's C: against gen/rt alone, the lift's choices in its a64_config.h, none on the command line)
     let mut lift_fl = base.clone();
     lift_fl.push(inc(&l.rt));
-    lift_fl.extend(s(&["-Wno-everything", "-fno-strict-aliasing", "-mcx16", "-O1", "-g0", "-ffunction-sections"]));
+    lift_fl.extend(s(&C_WARNINGS));
+    lift_fl.extend(s(&["-fno-strict-aliasing", "-mcx16", "-O1", "-g0", "-ffunction-sections"]));
     let rt_fl = if st.a64_rt_o2 { relevel(&lift_fl, Level::O1, Level::O2) } else { lift_fl.clone() };
     p.notes.push(format!("the lift's runtime at {} (RX_A64_RT_O2=0: -O1)", if st.a64_rt_o2 { "-O2" } else { "-O1" }));
 
@@ -267,6 +274,17 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
     // (the hot units with hot-cold splitting, the default; LONGSHOT_HOT_SPLIT=0, no flag)
     for u in p.units.iter_mut().filter(|u| u.kind == Kind::LiftedHotIr) {
         u.flags.extend(crate::hotsplit::flags(st.hot_split));
+    }
+    // (not the MSVC target's: its lld-link takes none of these options as the ELF and MinGW drivers do)
+    let lto_target = (linux || tc.mingw.is_some()) && cfg!(target_arch = "x86_64");
+    if st.hot_lto && lto_target {
+        for u in p.units.iter_mut().filter(|u| u.kind == Kind::LiftedHotIr) {
+            if p.hot_lto_link.is_empty() {
+                p.hot_lto_link = hot_lto_link(&u.flags, &tc.native_features, &l.work.join(LTO_CACHE));
+                p.notes.push("the lifted game's hot units: ThinLTO (RX_HOT_LTO=0: off)".into());
+            }
+            u.flags.push("-flto=thin".into());
+        }
     }
     if with_lift {
         for rel in LIFT_C {
@@ -520,7 +538,8 @@ fn plan_host(
     }
     // (the lift's headers: a64.h with the lift's choices in a64_config.h, so the host is built as the IR was written)
     hf.extend([inc(host), inc(&l.rt)]);
-    hf.extend(s(&["-Wno-everything", "-O2", "-g0", "-mcx16"]));
+    hf.extend(s(&C_WARNINGS));
+    hf.extend(s(&["-O2", "-g0", "-mcx16"]));
     if st.tracy {
         hf.extend(tracy_flags.iter().cloned());
         hf.push("-DTRACY_EXPORTS".into());
@@ -932,6 +951,27 @@ pub(crate) fn ir_unit_flags(base: &[String], level: Level) -> Vec<String> {
 /// the hot blocks where 1,000 gave up and spilled in them (LLVM's own default is 10,000, which measured the same here).
 fn hot_budget(f: Vec<String>) -> Vec<String> {
     f.iter().map(|x| x.replace("-region-complexity-budget=1000", "-region-complexity-budget=4000")).collect()
+}
+
+/// The game link's ThinLTO cache, in the work folder. lld takes an entry as it is, so a damaged one fails every link
+/// until the folder goes: the driver removes it after a failed link of the game.
+pub const LTO_CACHE: &str = "lto";
+
+/// The link's flags for hot units compiled with `hot` and `-flto=thin`. Their code is generated at the link, and their IR
+/// names no CPU, so the link is given what their compile was: the CPU (else lld builds them for plain x86-64) and, for
+/// `native`, each of its `features` (the CPU's name alone brings back AVX where the OS or the BIOS has it off), the
+/// level, and every LLVM option (LLVM runs hot-cold splitting and register allocation there). A function of another
+/// unit is imported only when it is small (LLVM's own limit is 100 instructions). What the link makes is kept in
+/// `cache` (LLVM's own, its key every input and option; LLVM prunes it), so a link again compiles only what changed.
+fn hot_lto_link(hot: &[String], features: &[String], cache: &Path) -> Vec<String> {
+    let mut f = s(&["-flto=thin"]);
+    f.extend(hot.iter().filter(|x| x.starts_with("-march=") || x.starts_with("-O")).cloned());
+    // (clang's driver hands lld the CPU's name, not -mcx16 or a feature that is off)
+    f.extend(features.iter().map(|x| format!("-Wl,-mllvm,-mattr={x}")));
+    f.extend(["-Xlinker".into(), format!("--thinlto-cache-dir={}", cache.display())]);
+    f.extend(s(&["-Wl,-mllvm,-mattr=+cx16", "-Wl,-mllvm,-import-instr-limit=40"]));
+    f.extend(hot.windows(2).filter(|w| w[0] == "-mllvm").map(|w| format!("-Wl,-mllvm,{}", w[1])));
+    f
 }
 
 #[cfg(test)]

@@ -62,6 +62,9 @@ pub struct Toolchain {
     pub third_party_cpu: Vec<String>,
     /// What `-march=native` is on this PC (`<cpu>_<tune>_<features' hash>`), when the game is built for it.
     pub native_cpu: Option<String>,
+    /// That CPU's features as clang names them (`+avx2`, `-avx512f`), for a link that generates code: clang's driver
+    /// hands lld a CPU's name alone, which turns on what this PC (or its OS) has switched off.
+    pub native_features: Vec<String>,
     /// `llvm-nm` (or `nm`), for the renderer's symbol check.
     pub nm: Option<PathBuf>,
 }
@@ -215,7 +218,8 @@ impl Toolchain {
         } else {
             vec![]
         };
-        let (cpu, third_party_cpu, native_cpu) = cpu_flags(&cc, &target, s, log)?;
+        let (cpu, third_party_cpu, native) = cpu_flags(&cc, &target, s, log)?;
+        let (native_cpu, native_features) = native.unzip();
         let nm = which("llvm-nm").or_else(|| which("nm"));
         Ok(Toolchain {
             windows: s.windows,
@@ -229,6 +233,7 @@ impl Toolchain {
             cpu,
             third_party_cpu,
             native_cpu,
+            native_features: native_features.unwrap_or_default(),
             nm,
         })
     }
@@ -286,7 +291,7 @@ fn place_lld_link(lld: &Path, dir: &Path) -> Result<()> {
 /// (`-march=native`, its name in `LONGSHOT_NATIVE_CPU`, which the crash window shows and the key holds); a CPU without
 /// v3's features gets x86-64-v2 or x86-64 (a CPU without AVX2 would stop at the first AVX2 instruction). `RX_MARCH`
 /// chooses instead. No contraction: a C expression is rounded as written (the exact bodies and FPX1's proofs assume it).
-type CpuFlags = (Vec<String>, Vec<String>, Option<String>);
+type CpuFlags = (Vec<String>, Vec<String>, Option<(String, Vec<String>)>);
 
 fn cpu_flags(cc: &Path, target: &[String], s: &Settings, log: &dyn Fn(&str)) -> Result<CpuFlags> {
     let nofma = "-ffp-contract=off".to_string();
@@ -299,7 +304,7 @@ fn cpu_flags(cc: &Path, target: &[String], s: &Settings, log: &dyn Fn(&str)) -> 
     };
     let (march, name) = match s.march.as_deref() {
         Some("native") => match native(&[]) {
-            Some((n, _)) => ("native".to_string(), Some(n)),
+            Some((n, feats)) => ("native".to_string(), Some((n, feats))),
             None => {
                 return Err(Error::player(
                     "cpu_unknown",
@@ -317,7 +322,7 @@ fn cpu_flags(cc: &Path, target: &[String], s: &Settings, log: &dyn Fn(&str)) -> 
             Some((n, feats)) => {
                 let has = |want: &[&str]| want.iter().all(|w| feats.iter().any(|f| f == &format!("+{w}")));
                 if has(V3) {
-                    ("native".to_string(), Some(n))
+                    ("native".to_string(), Some((n, feats)))
                 } else {
                     let m = if has(V2) { "x86-64-v2" } else { "x86-64" };
                     log(&format!("this CPU has no AVX2: the game is built for {m} (a little slower)"));
@@ -334,7 +339,7 @@ fn cpu_flags(cc: &Path, target: &[String], s: &Settings, log: &dyn Fn(&str)) -> 
         },
     };
     let mut cpu = with(&march);
-    if let Some(n) = &name {
+    if let Some((n, _)) = &name {
         log(&format!("the game is built for this PC's CPU ({n})"));
         cpu.push(format!("-DLONGSHOT_NATIVE_CPU={n}"));
     }

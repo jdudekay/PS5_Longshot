@@ -134,6 +134,9 @@ pub struct Settings {
     /// `LONGSHOT_HOT_SPLIT` (on by default, `0` off: [`crate::hotsplit::on`]): the hot units compiled with LLVM's
     /// hot-cold splitting ([`crate::hotsplit`]; the lift reads the same switch and writes them for it).
     pub hot_split: bool,
+    /// `RX_HOT_LTO` (on unless off): the hot units, and no others, compiled to ThinLTO bitcode and optimised together at
+    /// the game's link (x86-64 Linux and llvm-mingw: plan.rs's `hot_lto_link`).
+    pub hot_lto: bool,
     /// `LONGSHOT_MEM_GATE=0`: compilers start by the job count alone.
     pub mem_gate: bool,
     /// `LONGSHOT_OBJ_STORE`: one object store for every work folder; else the work folder's own.
@@ -206,6 +209,7 @@ impl Settings {
             ir_level: level("LONGSHOT_IR_LEVEL", Level::O1),
             cold_level: level("RX_COLD_OPT", Level::O1),
             hot_split: crate::hotsplit::on(get("LONGSHOT_HOT_SPLIT").as_deref()),
+            hot_lto: get("RX_HOT_LTO").is_none_or(|v| build_core::switch(&v) != Some(false)),
             mem_gate: get("LONGSHOT_MEM_GATE").as_deref() != Some("0"),
             obj_store: path(get("LONGSHOT_OBJ_STORE")).filter(|p| p.as_os_str() != "0"),
             third_party_objects,
@@ -338,4 +342,14 @@ mod tests {
         assert_eq!(s.third_party_objects, Some(None));
         assert_eq!(settings(&[("RX_VK_PGO", "gen")]).vk_pgo, Pgo::Generate);
     }
+
+    #[test]
+    fn hot_lto_is_on_unless_its_value_is_off() {
+        assert!(settings(&[]).hot_lto);
+        for (value, on) in [("1", true), ("on", true), ("true", true), ("0", false), ("off", false), ("no", false)] {
+            assert_eq!(settings(&[("RX_HOT_LTO", value)]).hot_lto, on, "{value:?}");
+        }
+        assert!(!settings(&[("RX_HOT_LTO", "false")]).hot_lto && !settings(&[("RX_HOT_LTO", "")]).hot_lto);
+    }
+
 }

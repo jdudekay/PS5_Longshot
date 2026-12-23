@@ -8,6 +8,7 @@
 //!   block, polling first when it goes back (to an address at or below the branch's: a back edge);
 //!   reaching another entry is a tail call of it (through any PLT stubs: the function they jump to); reaching
 //!   anything else stops the guest there;
+//! - a BL of a function that is one B to another entry calls the entry it goes to ([`Program::called`]);
 //! - BL and BLR write X30 first (BLR reads its target before), and call; RET returns; a BR with a recovered table is a
 //!   switch over it, any other BR an indirect jump; SVC calls the host and goes on;
 //! - an instruction that does not decode, that the semantics call undefined, or that they do not cover yet (the
@@ -99,17 +100,63 @@ pub struct Program<'a> {
     image: &'a image::Image,
     plan: &'a Plan,
     edits: &'a Edits,
+    /// The thunks a call of which stays one ([`Program::keeping`]).
+    kept: &'a BTreeSet<u64>,
 }
+
+/// No thunks kept: [`Program::new`]'s.
+static NO_THUNKS: BTreeSet<u64> = BTreeSet::new();
 
 impl<'a> Program<'a> {
     /// The program of this image and plan, with these edits (none: [`Edits::default`]).
     pub fn new(image: &'a image::Image, plan: &'a Plan, edits: &'a Edits) -> Program<'a> {
-        Program { image, plan, edits }
+    /// The thunks a call of which stays one ([`Program::keeping`]).
+    kept: &'a BTreeSet<u64>,
     }
 
     /// The function PLT stubs lead to from `t` ([`cfg::plan::Plan::callee`]).
     pub fn callee(&self, t: u64) -> u64 {
         self.plan.callee(t)
+    }
+
+    /// The function a BL to `t` calls: the one PLT stubs lead to, or the stub that reads its slot ([`Plan::called`]),
+    /// and, while that is a thunk (one B to another entry and nothing else, with no edit), the one it goes to, over four
+    /// thunks at most and none of them twice. A thunk writes no register, and X30 is the caller's with it or without.
+    pub fn called(&self, t: u64) -> u64 {
+        let mut met = [self.plan.callee(t); 5];
+        let mut n = 0;
+        while n < 4
+            && let Some(next) = self.single_jump(met[n])
+            && !met[..=n].contains(&next)
+        {
+            n += 1;
+            met[n] = next;
+        }
+        met[n]
+    }
+
+    /// Where the function at `t` goes when it is a thunk ([`Program::called`]), through any PLT stubs after it: none
+    /// for one with an edit or kept ([`Program::keeping`]), whose own code must run, nor to or from a setjmp owner, a
+    /// call of which is not a plain one, nor to a stub that reads its slot, which may go to a setjmp owner.
+    fn single_jump(&self, t: u64) -> Option<u64> {
+        let plan = self.plan;
+        if plan.functions.get(&t)?.len() != 1
+            || plan.plt.contains_key(&t)
+            || self.edits.contains_key(&t)
+            || self.kept.contains(&t)
+        {
+            return None;
+        }
+        // (the image's own word: a function a version changes is kept)
+        let Flow::Jump { offset } = a64::decode(self.image.insn(t)?)?.flow() else { return None };
+        let to = t.wrapping_add(offset as u64);
+        let callee = self.callee(to);
+        if self.plan.callee(to) != callee {
+            return None;
+        }
+        let entries = [to, callee].iter().all(|e| plan.entries.contains(e));
+        let owner = [t, callee].iter().any(|e| plan.setjmp_owners.contains_key(e));
+        (entries && !owner && callee != t).then_some(callee)
     }
 
     /// The function at `entry` as mid IR, with its edits, or why it is not lifted.
@@ -131,7 +178,8 @@ impl<'a> Program<'a> {
     /// and words, its labels, its jump tables and devirtualised calls, and of each address its code or its edits' code
     /// may go to (a branch's, a call's, a table's target, the next instruction, an edit's goto or label) whether that
     /// is an entry, the function a call there
-    /// reaches through the PLT, and that function's setjmp return addresses; a PLT stub's record. Two functions with
+    /// reaches through the PLT, and that function's setjmp return addresses; where a BL goes instead when it calls a
+    /// thunk ([`Program::called`]); a PLT stub's record. Two functions with
     /// the same text lift to the same IR, so a function's key is this text's hash, and a change elsewhere in the
     /// program (another function's code, an entry far away) leaves it as it was.
     pub fn inputs(&self, entry: u64) -> String {
@@ -147,8 +195,17 @@ impl<'a> Program<'a> {
             let _ = write!(s, " {pc:x}:{w:08x}");
             targets.extend([pc, pc + 4]);
             match a64::decode(w).map(|i| i.flow()) {
-                Some(Flow::Jump { offset } | Flow::CondJump { offset } | Flow::Call { offset }) => {
+                Some(Flow::Jump { offset } | Flow::CondJump { offset }) => {
                     targets.insert(pc.wrapping_add(offset as u64));
+                }
+                Some(Flow::Call { offset }) => {
+                    let t = pc.wrapping_add(offset as u64);
+                    targets.insert(t);
+                    // (a thunk's B is another function's code, but the caller's call goes where it does)
+                    let called = self.called(t);
+                    if called != self.plan.callee(t) {
+                        let _ = write!(s, " called={called:x}");
+                    }
                 }
                 Some(Flow::JumpReg) => {
                     if let Some(t) = self.plan.jump_tables.get(&pc) {
@@ -440,16 +497,17 @@ impl<'p, 'a> Builder<'p, 'a> {
                 }
             }
             Flow::Call { offset } => {
-                let t = self.program.callee(pc.wrapping_add(offset as u64));
-                if entries.contains(&t) {
+                let t = pc.wrapping_add(offset as u64);
+                let (target, callee) = (self.program.called(t), self.program.callee(t));
+                if entries.contains(&callee) {
                     self.set_link(b, pc);
-                    match self.program.plan.setjmp_owners.get(&t) {
+                    match self.program.plan.setjmp_owners.get(&target) {
                         Some(owned) => {
                             let rets =
-                                setjmp_rets(owned).ok_or(Skip::SetjmpReturns { owner: t, count: owned.len() })?;
-                            self.f.push(b, Op::SetjmpCall { target: t, rets })
+                                setjmp_rets(owned).ok_or(Skip::SetjmpReturns { owner: target, count: owned.len() })?;
+                            self.f.push(b, Op::SetjmpCall { target, rets })
                         }
-                        None => self.f.push(b, Op::Call { target: t }),
+                        None => self.f.push(b, Op::Call { target }),
                     };
                 } else {
                     self.f.terminate(b, Term::Trap { pc, word });

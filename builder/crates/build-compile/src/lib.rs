@@ -34,6 +34,7 @@ pub mod toolchain;
 pub mod vk_profile;
 
 pub use options::{EarlyRenderer, IrSource, IrText, Mode, Options, RendererReady, Settings};
+pub use plan::LTO_CACHE;
 
 use build_core::report::{Event, Reporter, UnitResult};
 use build_core::{Error, IoContext, Result};
@@ -252,6 +253,7 @@ mod prepare_tests {
             cpu: vec![],
             third_party_cpu: vec![],
             native_cpu: None,
+            native_features: vec![],
             nm: None,
         };
         let l = Layout::of(&o);
@@ -1037,6 +1039,7 @@ fn links(
                 cmd.extend(tc.linker(&[format!("/implib:{}", l.out.join("longshot_tracy.lib").display())]));
             }
         }
+        cmd.extend(p.hot_lto_link.iter().cloned());
         cmd.extend(threads.iter().cloned());
         let t = Instant::now();
         let res = link::run(&cmd, &exe, cc_id, &log)?;
