@@ -833,6 +833,7 @@ struct PodBindIndexBuffer { VkCommandBuffer cb; VkBuffer buf; VkDeviceSize off; 
 struct PodDepthBias { VkCommandBuffer cb; float a, b, c; };
 struct PodBlendConstants { VkCommandBuffer cb; float b[4]; };
 struct PodPushConstants { VkCommandBuffer cb; VkPipelineLayout layout; VkShaderStageFlags stages; uint32_t offset, size; uint8_t has_values; };
+struct PodPushDescriptorTemplate { VkCommandBuffer cb; VkDescriptorUpdateTemplate tpl; VkPipelineLayout layout; uint32_t set; uint32_t data_bytes; };
 struct PodBindVertexBuffers2 { VkCommandBuffer cb; uint32_t first, n; uint8_t has_bufs, has_offs, has_sizes, has_strides; };
 struct PodCountArray { VkCommandBuffer cb; uint32_t n; uint8_t has_data; };
 struct PodFirstCountArray { VkCommandBuffer cb; uint32_t first, n; uint8_t has_data; };
@@ -934,6 +935,12 @@ inline void dispatch_fast(const Packet* p) {
         const auto* h = reinterpret_cast<const PodPushConstants*>(p + 1);
         ::vkx::vkCmdPushConstants(h->cb, h->layout, h->stages, h->offset, h->size,
                                   h->has_values ? static_cast<const void*>(h + 1) : nullptr);
+        break;
+    }
+    case OP_vkCmdPushDescriptorSetWithTemplateKHR: {
+        const auto* h = reinterpret_cast<const PodPushDescriptorTemplate*>(p + 1);
+        ::vkx::vkCmdPushDescriptorSetWithTemplateKHR(h->cb, h->tpl, h->layout, h->set,
+                                                     static_cast<const void*>(h + 1));
         break;
     }
     case OP_vkCmdBindVertexBuffers2: {

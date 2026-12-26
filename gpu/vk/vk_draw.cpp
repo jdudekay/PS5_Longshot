@@ -10977,7 +10977,6 @@ TLS_OBJECT(prog_fast_mru_tls, ProgFastMru)
             ca.fixed_dim = (uint8_t)tdesc.type;
             ca.expect = expect;
             ca.flags = (uint8_t)((c2 ? 2u : 0u) | (tdesc.has_secondary ? 4u : 0u) |
-                                 (tdesc.shift_single_word ? 8u : 0u) |
                                  ((!pm_strict && tdesc.type_fixed) ? 16u : 0u) |
                                  ((!pm_strict && tdesc.is_depth && !tdesc.is_integer) ? 32u : 0u));
         }

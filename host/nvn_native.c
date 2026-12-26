@@ -1603,6 +1603,71 @@ static void live_handle_remove(uint64_t h) {   /* (copy_lock held exclusively; b
 /* (longshot) The least `after` of the dead copies (UINT64_MAX: none): every AddControlMemory went through all of them under the
    exclusive lock, though none could go before the replay passed that one */
 static uint64_t dead_first = UINT64_MAX;
+/* (longshot) Compact indexed, generation-tagged handle table for EndRecording: 32 KiB chunks of 4096 8-byte slots
+   holding (gen << 48) | ptr, with LIFO reuse so active handles stay packed in L2/L3 instead of probing a multi-MB
+   open-addressing table. Bit 63 tags these handles; raw-pointer handles (fallback / unit tests) still use live_handles. */
+#define REC_HANDLE_TAG (1ull << 63)
+#define REC_HCHUNK_BITS 12u
+#define REC_HCHUNK_SIZE (1u << REC_HCHUNK_BITS)
+#define REC_HCHUNKS 256u
+#define REC_PTR_MASK ((1ull << 48) - 1)
+static uint64_t *rec_hchunks[REC_HCHUNKS];
+static uint16_t *rec_hgens[REC_HCHUNKS];
+static uint32_t *rec_hfree;
+static uint32_t rec_hfree_n, rec_hfree_cap, rec_hnext;
+static uint64_t rec_handle_alloc(uint8_t *copy, uint32_t *out_hidx) {   /* (copy_lock held exclusively) */
+    uint32_t idx;
+    if (rec_hfree_n) {
+        idx = rec_hfree[--rec_hfree_n];
+    } else {
+        if (rec_hnext >= REC_HCHUNKS * REC_HCHUNK_SIZE) return *out_hidx = 0, 0;
+        idx = rec_hnext++;
+    }
+    const uint32_t ci = idx >> REC_HCHUNK_BITS, off = idx & (REC_HCHUNK_SIZE - 1);
+    if (!rec_hchunks[ci]) {
+        uint64_t *slots = (uint64_t *)hos_xrealloc(NULL, REC_HCHUNK_SIZE * sizeof *slots, "native NVN: recording handle slots");
+        uint16_t *gens = (uint16_t *)hos_xrealloc(NULL, REC_HCHUNK_SIZE * sizeof *gens, "native NVN: recording handle gens");
+        memset(slots, 0, REC_HCHUNK_SIZE * sizeof *slots);
+        memset(gens, 0, REC_HCHUNK_SIZE * sizeof *gens);
+        rec_hgens[ci] = gens;
+        __atomic_store_n(&rec_hchunks[ci], slots, __ATOMIC_RELEASE);
+    }
+    uint16_t gen = ++rec_hgens[ci][off];
+    if (!gen) gen = ++rec_hgens[ci][off];
+    __atomic_store_n(&rec_hchunks[ci][off], ((uint64_t)gen << 48) | ((uint64_t)(uintptr_t)copy & REC_PTR_MASK), __ATOMIC_RELEASE);
+    *out_hidx = idx + 1;
+    return REC_HANDLE_TAG | ((uint64_t)gen << 24) | (uint64_t)idx;
+}
+static void rec_handle_free(uint32_t idx) {   /* (copy_lock held exclusively) */
+    const uint32_t ci = idx >> REC_HCHUNK_BITS, off = idx & (REC_HCHUNK_SIZE - 1);
+    if (ci >= REC_HCHUNKS || !rec_hchunks[ci]) return;
+    __atomic_store_n(&rec_hchunks[ci][off], 0, __ATOMIC_SEQ_CST);
+    if (rec_hfree_n == rec_hfree_cap) {
+        rec_hfree_cap = rec_hfree_cap ? rec_hfree_cap * 2 : 1024;
+        rec_hfree = (uint32_t *)hos_xrealloc(rec_hfree, rec_hfree_cap * sizeof *rec_hfree, "native NVN: recording handle free list");
+    }
+    rec_hfree[rec_hfree_n++] = idx;
+}
+static uint64_t rec_handle_ptr(uint64_t h) {
+    const uint32_t idx = (uint32_t)(h & 0xFFFFFFu);
+    const uint16_t gen = (uint16_t)((h >> 24) & 0xFFFFu);
+    const uint32_t ci = idx >> REC_HCHUNK_BITS;
+    uint64_t *chunk = (gen && ci < REC_HCHUNKS) ? __atomic_load_n(&rec_hchunks[ci], __ATOMIC_ACQUIRE) : NULL;
+    const uint64_t slot = chunk ? __atomic_load_n(&chunk[idx & (REC_HCHUNK_SIZE - 1)], __ATOMIC_ACQUIRE) : 0;
+    if (!slot || (uint16_t)(slot >> 48) != gen)
+        die("command handle %#llx is not a live recording", (unsigned long long)h);
+    return slot & REC_PTR_MASK;
+}
+static void rec_handle_verify(uint64_t h, uint64_t ptr) {
+    const uint32_t idx = (uint32_t)(h & 0xFFFFFFu);
+    const uint16_t gen = (uint16_t)((h >> 24) & 0xFFFFu);
+    uint64_t *chunk = __atomic_load_n(&rec_hchunks[idx >> REC_HCHUNK_BITS], __ATOMIC_ACQUIRE);
+    const uint64_t want = ((uint64_t)gen << 48) | (ptr & REC_PTR_MASK);
+    if (!chunk || __atomic_load_n(&chunk[idx & (REC_HCHUNK_SIZE - 1)], __ATOMIC_ACQUIRE) != want ||
+        __atomic_load_n(&((const copy_prefix *)(uintptr_t)ptr - 1)->magic, __ATOMIC_SEQ_CST) != COPY_MAGIC)
+        die("command handle %#llx is not a live recording", (unsigned long long)h);
+}
+static void free_dead_copies(void) {   /* (copy_lock held) */
     const uint64_t done = rx_nvn_replayed();
     if (done < dead_first) return;
     uint64_t first = UINT64_MAX;
@@ -1749,6 +1814,24 @@ NV(nvnCommandBufferBeginRecording) {
     o->hw_used -= 8;   /* BEGIN / END have no hardware equivalent */
     o->hw_start = o->hw_used;
 }
+static size_t recording_hw_bytes(const uint8_t *p, size_t n) {
+    (void)p;
+    return n > 16 ? n - 16 : 0;
+}
+/* the recording, BEGIN to END, is contiguous in the command buffer's segment: one copy of it */
+static uint8_t *flatten(const uint8_t *p, size_t n) {
+    unsigned cls;
+    const size_t node_off = (sizeof(copy_prefix) + n + 7u) & ~7ull;
+    uint8_t *out = (uint8_t *)pool_get(node_off + sizeof(rec_node), &cls, "native NVN: recording copy");
+    memcpy(out + sizeof(copy_prefix), p, n);
+    copy_prefix *pre = (copy_prefix *)out;
+    pre->cls = (uint16_t)cls;
+    pre->pad = 1;   /* (bit 0: rec_node space reserved after records) */
+    pre->magic = COPY_MAGIC;
+    pre->bytes = (uint32_t)(sizeof(copy_prefix) + n);
+    pre->hw_bytes = (uint32_t)recording_hw_bytes(p, n);
+    pre->reserved = 0;
+    InterlockedAdd64(&copy_bytes, (LONG64)pre->bytes);
     return out + sizeof(copy_prefix);
 }
 /* (longshot) A recording that fills more than a quarter of its segment's block becomes its handle in place: the prefix goes in
