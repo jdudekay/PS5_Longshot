@@ -583,9 +583,6 @@ fn program_summaries(s: &Session, jobs: usize, r: &Reporter) -> (llvm::Summaries
         if let Some(w) = &mut l.wrapper {
             sh = sh.or(prepared(w));
         }
-        for v in s.switched.get(&e).into_iter().flat_map(|sw| &sw.versions) {
-            sh = sh.or(prepared(&mut program.version(v).lift(e).ok()?.body));
-        }
         Some(sh)
     };
     let mut shapes = per_function(&entries, jobs, shape);
